@@ -267,8 +267,19 @@ fn ours(key: &str) -> bool {
 }
 
 /// The settings in force: the user's, with the project's over them. Says
-/// what was wrong with either file, if anything.
+/// what was wrong with either file, if anything. NeoCode itself reads the
+/// files and settles them apart, to lay the rules over them in between.
+#[cfg(test)]
 pub fn load(dir: Option<&Path>, root: Option<&Path>) -> (Settings, Vec<String>) {
+    let (values, mut problems) = read_files(dir, root);
+    let (settings, more) = settle(&values, &Map::new());
+    problems.extend(more);
+    (settings, problems)
+}
+
+/// NeoCode's values in the user's file, with the project's over them, by
+/// whole name; and what was wrong with either file, if anything.
+pub fn read_files(dir: Option<&Path>, root: Option<&Path>) -> (Map<String, Value>, Vec<String>) {
     let mut problems = vec![];
     let mut values = Map::new();
     if let Some(dir) = dir {
@@ -301,9 +312,18 @@ pub fn load(dir: Option<&Path>, root: Option<&Path>) -> (Settings, Vec<String>) 
         }
     }
     values.retain(|key, _| ours(key));
+    (values, problems)
+}
+
+/// The settings `values` come to with `over` laid over them: this
+/// computer's `[when.*]` blocks and the rules that hold of the file in
+/// front, as `neo_desktop::live` gives them. Says which values could not
+/// be used.
+pub fn settle(values: &Map<String, Value>, over: &Map<String, Value>) -> (Settings, Vec<String>) {
+    let mut values = values.clone();
+    values.extend(over.iter().filter(|(key, _)| ours(key)).map(|(k, v)| (k.clone(), v.clone())));
     let (settings, wrong) = Settings::from(&values);
-    problems.extend(wrong.into_iter().map(|key| format!("\"{key}\" in the settings has a value NeoCode can't use.")));
-    (settings, problems)
+    (settings, wrong.into_iter().map(|key| format!("\"{key}\" in the settings has a value NeoCode can't use.")).collect())
 }
 
 /// What was open in a folder.
