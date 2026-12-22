@@ -8,7 +8,9 @@
 // Release builds on Windows open no console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 mod dap;
@@ -22,9 +24,14 @@ mod side;
 
 use neo::prelude::*;
 use neo::{Color, Key, KeyEvent, Proxy, Size};
+use neo::frp::{Behavior, Listener, Mut, Sink};
+use neo::frp::Event as Happens;
+use neo::{Inputs, Outputs, Reactive};
 use neo_desktop::Desktop;
-use neo_desktop::control::{Args, Commands, Control};
-use serde_json::json;
+use neo_desktop::control::{Args, Commands};
+use neo_desktop::live::{Known, KnownExt, Live};
+use neo_desktop::reactive::Shared;
+use serde_json::{Map, Value, json};
 
 // ---------------------------------------------------------------------------
 // Sample project, shown when no folder is given.
@@ -224,7 +231,8 @@ struct NeoCode {
     keymap: Keymap,
     /// The folder that is open, when the project is on disk.
     root: Option<PathBuf>,
-    desktop: Desktop,
+    /// What NeoCode needs of the desktop's appearance, as it last heard.
+    desk: Desk,
     servers: intel::Servers,
     /// What was last run from a lens, showing under the editor.
     run: Option<runner::Run>,
@@ -234,6 +242,11 @@ struct NeoCode {
     settings: settings::Settings,
     /// When the settings files were last seen written.
     settings_seen: [Option<std::time::SystemTime>; 2],
+    /// NeoCode's values in those files, the project's over the user's.
+    files: Map<String, Value>,
+    /// What this computer's `[when.*]` blocks and the rules that hold of
+    /// the file in front lay over them.
+    over: Map<String, Value>,
     /// NeoCode's own folder, where settings and what was open are kept.
     /// Tests keep nothing unless they say where.
     config: Option<PathBuf>,
@@ -262,8 +275,38 @@ struct NeoCode {
     page: side::Page,
     side_shown: bool,
     source: side::Source,
-    /// Its commands, and the keys, rules and hooks of the settings files.
-    control: Control<Msg>,
+    /// What happened, for `neo watch` and the hooks, said once the message
+    /// that made it happen has been handled.
+    told: RefCell<Vec<(&'static str, Value)>>,
+}
+
+/// What NeoCode needs of the desktop's appearance: its themes, and whether
+/// it is set to dark.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Desk {
+    light: Theme,
+    dark: Theme,
+    prefers_dark: bool,
+}
+
+impl Desk {
+    fn of(d: &Desktop) -> Self {
+        Self { light: d.theme(Scheme::Light), dark: d.theme(Scheme::Dark), prefers_dark: d.appearance.scheme == neo_desktop::SchemePref::Dark }
+    }
+
+    /// The window's theme: the desktop's for the system's scheme, coloured
+    /// as chosen, and dark or light if the sun and moon button says so.
+    fn theme(&self, system: Scheme, syntax: neo::Syntax, dark: Option<bool>) -> Theme {
+        let mut theme = if system == Scheme::Dark { self.dark } else { self.light };
+        theme.syntax = syntax;
+        // The sun and moon button overrides the desktop's scheme for this window.
+        match dark {
+            Some(true) => theme.scheme = Scheme::Dark,
+            Some(false) => theme.scheme = Scheme::Light,
+            None => {}
+        }
+        theme
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -276,7 +319,16 @@ enum Msg {
     Save,
     ToggleScheme,
     ClearToast,
+    /// Time to see whether the settings files have changed.
     Poll,
+    /// The desktop's appearance changed.
+    Desk(Desk),
+    /// Something to say in the corner: a mistake in the keys or hooks, or
+    /// a command one of them named that could not be run.
+    Toast(String),
+    /// What this computer's `[when.*]` blocks and the rules that hold of
+    /// the file in front lay over the settings now.
+    Over(Map<String, Value>),
     /// The Settings entry and panel every Neo app has.
     Desktop(neo_desktop::DesktopMsg),
     /// The keys to edit with: an index into [`KEYMAPS`].
@@ -436,7 +488,7 @@ impl NeoCode {
             }
             nodes.push(Node { name: parts[parts.len() - 1].into(), path: path.to_string(), depth: parts.len() - 1, dir: false, expanded: false, source: Some(Source::Memory(text)) });
         }
-        let mut app = Self { project: "aurora".into(), nodes, tabs: vec![], active: None, dark: None, toast: None, keymap: Keymap::Vim, root: None, desktop: Desktop::load(), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default(), control: Control::new(commands()) };
+        let mut app = Self { project: "aurora".into(), nodes, tabs: vec![], active: None, dark: None, toast: None, keymap: Keymap::Vim, root: None, desk: Desk::of(&Desktop::load()), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], files: Map::new(), over: Map::new(), config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default(), told: RefCell::new(vec![]) };
         for p in ["src/main.rs", "src/solar.rs", "Cargo.toml"] {
             if let Some(i) = app.nodes.iter().position(|n| n.path == p) {
                 app.update(Msg::Open(i));
@@ -477,7 +529,7 @@ impl NeoCode {
     fn folder(root: &Path) -> Self {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let (project, nodes) = Self::load(&root);
-        Self { project, nodes, tabs: vec![], active: None, dark: None, toast: None, keymap: Keymap::Vim, root: Some(root), desktop: Desktop::load(), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default(), control: Control::new(commands()) }
+        Self { project, nodes, tabs: vec![], active: None, dark: None, toast: None, keymap: Keymap::Vim, root: Some(root), desk: Desk::of(&Desktop::load()), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], files: Map::new(), over: Map::new(), config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default(), told: RefCell::new(vec![]) }
     }
 
     /// The folder a file belongs to: the nearest one above it that looks
@@ -553,7 +605,7 @@ impl NeoCode {
         self.tabs.clear();
         self.active = None;
         Self::remember(&dir);
-        self.control.emit("folder-opened", json!({ "path": dir.to_string_lossy() }));
+        self.say("folder-opened", json!({ "path": dir.to_string_lossy() }));
         self.root = Some(dir);
         // The servers were started for the old folder.
         self.servers.reset();
@@ -633,7 +685,7 @@ fn file_icon(name: &str) -> neo::theme::Icon {
 impl NeoCode {
     /// Whether the window is dark: the override if set, else the desktop setting.
     fn is_dark(&self) -> bool {
-        self.dark.unwrap_or(self.desktop.appearance.scheme == neo_desktop::SchemePref::Dark)
+        self.dark.unwrap_or(self.desk.prefers_dark)
     }
 }
 
@@ -669,7 +721,7 @@ impl NeoCode {
                 doc.set_keymap(self.keymap);
                 self.tabs.push(Tab { saved: doc.revision(), doc, language: Language::from_path(&node.name), name: node.name, path: node.path, disk, server: None, version: 0, synced: 0, diagnostics: vec![], tokens: std::rc::Rc::from([]), popup: None, lenses: vec![], pointed: None, hover_for: None });
                 self.active = Some(self.tabs.len() - 1);
-                self.control.emit("opened", tab_fields(&self.tabs[self.tabs.len() - 1]));
+                self.say("opened", tab_fields(&self.tabs[self.tabs.len() - 1]));
                 self.lsp_open(self.tabs.len() - 1);
             }
             Msg::ToggleDir(i) => self.nodes[i].expanded = !self.nodes[i].expanded,
@@ -681,7 +733,7 @@ impl NeoCode {
             Msg::Close(i) => {
                 if i < self.tabs.len() {
                     self.lsp_closing(i);
-                    self.control.emit("closed", tab_fields(&self.tabs[i]));
+                    self.say("closed", tab_fields(&self.tabs[i]));
                     self.tabs.remove(i);
                     self.active = if self.tabs.is_empty() {
                         None
@@ -836,8 +888,8 @@ impl NeoCode {
                 match result {
                     Ok(msg) => {
                         t.saved = t.doc.revision();
-                        self.control.emit("saved", tab_fields(t));
-                        let settings = t.disk.as_deref().is_some_and(|p| settings_files.iter().any(|f| f == p));
+                        let (fields, settings) = (tab_fields(t), t.disk.as_deref().is_some_and(|p| settings_files.iter().any(|f| f == p)));
+                        self.say("saved", fields);
                         self.toast = Some(msg);
                         // Saving the settings is how they are changed.
                         if settings {
@@ -860,20 +912,13 @@ impl NeoCode {
                 self.keep(settings::THEME, if self.is_dark() { "dark" } else { "light" }.into());
             }
             Msg::ClearToast => self.toast = None,
-            Msg::Desktop(m) => {
-                self.desktop.update(m);
-            }
+            // The desktop's own, which `Shared` keeps.
+            Msg::Desktop(_) => {}
+            Msg::Desk(desk) => self.desk = desk,
+            // Something about the keys or hooks to say.
+            Msg::Toast(said) => self.toast = Some(said),
+            Msg::Over(over) => self.follow_rules(over),
             Msg::Poll => {
-                self.desktop.poll();
-                if self.control.poll()
-                    && let Some(first) = self.control.problems().first()
-                {
-                    self.toast = Some(first.clone());
-                }
-                // A key or a hook named a command that could not be run.
-                if let Some(why) = self.control.take_failure() {
-                    self.toast = Some(why);
-                }
                 // The settings changed in the file by hand, in another editor say.
                 let stamp = self.settings_stamp();
                 if stamp != self.settings_seen {
@@ -885,8 +930,8 @@ impl NeoCode {
     }
 }
 
-impl App for NeoCode {
-    type Message = Msg;
+/// What the network reads of NeoCode.
+impl NeoCode {
 
     fn title(&self) -> String {
         match self.active_tab() {
@@ -895,41 +940,41 @@ impl App for NeoCode {
         }
     }
 
-    fn window(&self) -> WindowSettings {
-        WindowSettings { size: Size::new(1280.0, 820.0), app_id: Some("org.neo.Code".into()), ..Default::default() }
-    }
-
-    fn app_menu(&self) -> Vec<MenuEntry<Msg>> {
-        self.desktop.app_menu(Msg::Desktop)
-    }
-
     fn theme(&self, system: Scheme) -> Theme {
-        let mut theme = self.desktop.theme(system);
-        theme.syntax = self.settings.syntax;
-        // The sun and moon button overrides the desktop's scheme for this window.
-        match self.dark {
-            Some(true) => theme.scheme = Scheme::Dark,
-            Some(false) => theme.scheme = Scheme::Light,
-            None => {}
-        }
-        theme
+        self.desk.theme(system, self.settings.syntax, self.dark)
     }
 
     fn start(&mut self, proxy: Proxy<Msg>) {
-        self.control.start(proxy.clone());
         self.find_servers(proxy);
     }
 
-    fn subscriptions(&self) -> Vec<Subscription<Msg>> {
-        let mut subs = vec![Desktop::subscription(Msg::Poll)];
-        if self.toast.is_some() {
-            subs.push(Subscription::every(Duration::from_secs(3), Msg::ClearToast));
+    /// The timers wanted now, each while it is: a toast goes after three
+    /// seconds, and the mouse resting on a word not yet asked about is
+    /// looked at every 60 ms.
+    fn clears_in(&self) -> Option<Duration> {
+        self.toast.is_some().then_some(Duration::from_secs(3))
+    }
+
+    fn hover_every(&self) -> Option<Duration> {
+        self.hover_waiting().then_some(Duration::from_millis(60))
+    }
+
+    /// What the settings files' rules are matched against: the file in
+    /// front, by its path on disk where it has one, and the editor's mode.
+    fn known(&self) -> Known {
+        let mut known = Known::new();
+        if let Some(t) = self.active_tab() {
+            known = known.with("path", t.disk.as_ref().map_or_else(|| t.path.clone(), |d| d.to_string_lossy().into_owned()));
         }
-        // Only while the mouse is resting on a word not yet asked about.
-        if self.hover_waiting() {
-            subs.push(Subscription::every(Duration::from_millis(60), Msg::HoverTick));
+        if let Some(mode) = self.mode() {
+            known = known.with("mode", mode);
         }
-        subs
+        known
+    }
+
+    /// Says that `name` happened, once the message being handled is done.
+    fn say(&self, name: &'static str, fields: Value) {
+        self.told.borrow_mut().push((name, fields));
     }
 
     fn menus(&self) -> Vec<Menu<Msg>> {
@@ -981,12 +1026,8 @@ impl App for NeoCode {
     }
 
     fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
-        // The user's own keys from the settings file come first. The editor
-        // has had the key already, so these are keys it left alone.
-        if let Some(m) = self.control.on_key(k, self.mode()) {
-            return Some(m);
-        }
-        // Ctrl+Tab goes to the terminal and back, on every system.
+        // The user's own keys from the settings file have come first (see
+        // `NeoCode::build`). Ctrl+Tab goes to the terminal and back, on every system.
         if k.key == Key::Tab && k.modifiers.ctrl {
             return Some(Msg::ToggleTerminal);
         }
@@ -1023,9 +1064,6 @@ impl App for NeoCode {
         }
     }
 
-    fn view(&self) -> Element<Msg> {
-        self.desktop.with_settings(self.content(), "NeoCode Settings", Msg::Desktop, self.settings_rows())
-    }
 }
 
 impl NeoCode {
@@ -1270,7 +1308,10 @@ impl NeoCode {
 
     /// Reads the settings again and puts them into effect.
     fn load_settings(&mut self) {
-        let (found, problems) = settings::load(self.config.as_deref(), self.root.as_deref());
+        let (files, mut problems) = settings::read_files(self.config.as_deref(), self.root.as_deref());
+        self.files = files;
+        let (found, wrong) = settings::settle(&self.files, &self.over);
+        problems.extend(wrong);
         self.keymap = found.keymap;
         for t in &mut self.tabs {
             t.doc.set_keymap(self.keymap);
@@ -1281,6 +1322,27 @@ impl NeoCode {
             self.toast = Some(first);
         }
         self.settings_seen = self.settings_stamp();
+    }
+
+    /// Puts into effect what this computer's blocks and the rules that hold
+    /// of the file in front now lay over the settings: only what that
+    /// changes, so a choice made from a menu stands until they change it.
+    fn follow_rules(&mut self, over: Map<String, Value>) {
+        if over == self.over {
+            return;
+        }
+        self.over = over;
+        let (found, _) = settings::settle(&self.files, &self.over);
+        if found.keymap != self.settings.keymap {
+            self.keymap = found.keymap;
+            for t in &mut self.tabs {
+                t.doc.set_keymap(self.keymap);
+            }
+        }
+        if found.dark != self.settings.dark {
+            self.dark = found.dark;
+        }
+        self.settings = found;
     }
 
     /// When the settings files, the user's and the project's, were last written.
@@ -1333,7 +1395,7 @@ impl NeoCode {
         doc.set_keymap(self.keymap);
         self.tabs.push(Tab { saved: doc.revision(), doc, language: Language::from_path(&name), name, path: key, disk: Some(file.to_path_buf()), server: None, version: 0, synced: 0, diagnostics: vec![], tokens: std::rc::Rc::from([]), popup: None, lenses: vec![], pointed: None, hover_for: None });
         self.active = Some(self.tabs.len() - 1);
-        self.control.emit("opened", tab_fields(&self.tabs[self.tabs.len() - 1]));
+        self.say("opened", tab_fields(&self.tabs[self.tabs.len() - 1]));
     }
 
     /// Opens a file by its path, at a line counted from zero if one is
@@ -1474,6 +1536,180 @@ impl<M: 'static, T: Into<Element<M>>> Keyed<M> for T {
     }
 }
 
+/// Each value of `b` that differs from the last (the first always),
+/// looked at once each occurrence of `when` has committed, in a
+/// transaction of its own.
+fn changes<T: Clone + PartialEq + 'static>(keep: &mut Vec<Listener>, b: &Behavior<T>, when: &Happens<()>) -> Happens<T> {
+    let out = Sink::new();
+    let event = out.event();
+    let last: RefCell<Option<T>> = RefCell::new(None);
+    let b = b.clone();
+    keep.push(when.listen(move |()| {
+        let now = b.sample();
+        if last.borrow().as_ref() != Some(&now) {
+            *last.borrow_mut() = Some(now.clone());
+            out.send(now);
+        }
+    })
+    );
+    event
+}
+
+/// An occurrence every so often, as the last of `asked` says: a timer of
+/// its own started at each `Some`, and stopped at `None`, as a
+/// subscription that comes and goes is. Timed by the driver as
+/// [`Happens::every`] is.
+fn every_while(keep: &mut Vec<Listener>, asked: &Happens<Option<Duration>>) -> Happens<()> {
+    let out = Sink::new();
+    let event = out.event();
+    let slot: Rc<RefCell<Option<(Happens<()>, Listener)>>> = Rc::default();
+    keep.push(asked
+        .listen(move |period| {
+            let Some(period) = period else {
+                slot.borrow_mut().take();
+                return;
+            };
+            // A timer of its own, which the driver starts now.
+            let timer = Happens::every(period);
+            let out = out.clone();
+            let fired = timer.listen(move |()| out.send(()));
+            *slot.borrow_mut() = Some((timer, fired));
+        })
+        );
+    event
+}
+
+/// NeoCode, as it starts.
+struct Code {
+    desktop: Desktop,
+    code: NeoCode,
+}
+
+/// What a running NeoCode shows, for tests to look at.
+#[cfg_attr(not(test), allow(dead_code))]
+struct Running {
+    /// The network's listeners, which go when the app does.
+    _keep: Vec<Listener>,
+    code: Mut<NeoCode>,
+    shared: Shared<Msg>,
+    known: Behavior<Known>,
+}
+
+impl Reactive for Code {
+    type Message = Msg;
+    type Handle = Running;
+
+    fn build(self, io: Inputs<Msg>) -> (Outputs<Msg>, Running) {
+        // The network's listeners, kept for as long as the app runs.
+        let mut keep: Vec<Listener> = vec![];
+        let shared = Shared::with(&io, self.desktop, commands(), io.ui.filter_map(|m| if let Msg::Desktop(d) = m { Some(d) } else { None }));
+        // What was said before it ran is not news.
+        self.code.told.borrow_mut().clear();
+        let config = self.code.config.clone();
+        let code = Mut::new(self.code);
+        // What the timers, the settings and the control send back.
+        let back = Sink::<Msg>::new();
+        let msgs = io.ui.merge(&back.event()).merge(&shared.poll.map(|()| Msg::Poll));
+        code.on(&msgs, |c, m| {
+            c.update(m);
+            true
+        });
+        code.on(&io.started, |c, proxy| {
+            c.start(proxy);
+            true
+        });
+        let any = msgs.map(|_| ()).merge(&io.started.map(|_| ()));
+
+        // The desktop's look, which the editor's own colours are worked out
+        // from, as it is when NeoCode starts and each time it changes.
+        let desk = shared.desktop.map(Desk::of);
+        {
+            let back = back.clone();
+            let kept = changes(&mut keep, &desk, &any).listen(move |d| back.send(Msg::Desk(d)));
+            keep.push(kept);
+        }
+
+        // The keys and hooks: a mistake in them, once they are read again,
+        // and a command one named that could not be run, are said.
+        {
+            let (control, back) = (shared.control.clone(), back.clone());
+            let seen = std::cell::Cell::new(control.version());
+            keep.push(shared
+                .poll
+                .delay()
+                .listen(move |()| {
+                    if control.version() != seen.replace(control.version())
+                        && let Some(first) = control.with(|c| c.problems().first().cloned())
+                    {
+                        back.send(Msg::Toast(first));
+                    }
+                    if let Some(why) = control.with(|c| c.take_failure()) {
+                        back.send(Msg::Toast(why));
+                    }
+                })
+                );
+        }
+
+        // The settings: this computer's `[when.*]` blocks and the rules that
+        // hold of the file in front and the editor's mode, laid over the
+        // files, as they are when NeoCode starts and each time they change.
+        let known = code.map(|c| c.known()).cached();
+        if let Some(dir) = config {
+            let live = Live::at(neo_desktop::config::desktop_path(), settings::user_file(&dir), &shared.poll);
+            let over = live.shape().zip(&known, |shape, known| shape.over(&known));
+            let back = back.clone();
+            let kept = changes(&mut keep, &over, &any.merge(&shared.poll.delay())).listen(move |over| back.send(Msg::Over(over)));
+            keep.push(kept);
+        }
+
+        // A toast goes after three seconds; the mouse resting on a word is
+        // looked at every 60 ms until it has been asked about.
+        for (every, then) in [(code.map(|c| c.clears_in()), Msg::ClearToast), (code.map(|c| c.hover_every()), Msg::HoverTick)] {
+            let back = back.clone();
+            let asked = changes(&mut keep, &every, &any);
+            let kept = every_while(&mut keep, &asked).listen(move |()| back.send(then.clone()));
+            keep.push(kept);
+        }
+
+        // What happened, said for `neo watch` and the hooks.
+        let told = Sink::<(&'static str, Value)>::new();
+        {
+            let (c, told) = (code.clone(), told.clone());
+            keep.push(any.listen(move |()| {
+                for t in c.with(|c| c.told.borrow_mut().drain(..).collect::<Vec<_>>()) {
+                    told.send(t);
+                }
+            })
+            );
+        }
+        for name in ["opened", "closed", "saved", "folder-opened"] {
+            shared.emit(&told.event().filter(move |(n, _)| *n == name), name, |(_, fields)| fields);
+        }
+
+        // The settings panel over the window, with NeoCode's own rows in it.
+        let (desktop, shown) = (shared.desktop.clone(), code.clone());
+        let view = shared.desktop.map(|_| ()).zip(&code.map(|_| ()), move |(), ()| desktop.with(|d| shown.with(|c| d.with_settings(c.content(), "NeoCode Settings", Msg::Desktop, c.settings_rows()))));
+        let mut out = Outputs::new(view);
+        out.title = code.map(|c| c.title());
+        out.menus = code.map(|c| c.menus());
+        out.window = WindowSettings { size: Size::new(1280.0, 820.0), app_id: Some("org.neo.Code".into()), ..Default::default() };
+        // The user's own keys from the settings file come first, in the
+        // editor's mode. The editor has had the key already, so these are
+        // keys it left alone.
+        let (control, keys) = (shared.control.clone(), code.clone());
+        out.on_key = Box::new(move |k| {
+            let mode = keys.with(|c| c.mode());
+            control.with(|c| c.on_key(k, mode)).or_else(|| keys.with(|c| c.on_key(k)))
+        });
+        out.app_menu = shared.desktop.map(|d| d.app_menu(Msg::Desktop));
+        // The desktop's theme, with the colours and the scheme NeoCode chose.
+        let chosen = code.map(|c| (c.settings.syntax, c.dark));
+        let theme = desk.zip(&neo::system_scheme(&io.scheme), |d, s| (d, s)).zip(&chosen, |(d, system), (syntax, dark)| d.theme(system, syntax, dark));
+        neo::themed(&mut out, &theme);
+        (out, Running { _keep: keep, code, shared, known })
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(i) = args.iter().position(|a| a == "--snapshot") {
@@ -1507,14 +1743,13 @@ fn main() {
     if let Some(i) = asked.and_then(|a| app.tabs.iter().position(|t| t.path == a)) {
         app.active = Some(i);
     }
-    if let Err(e) = neo::run(app) {
+    if let Err(e) = neo::run_reactive(Code { desktop: Desktop::load(), code: app }) {
         eprintln!("neo-code: {e}");
         std::process::exit(1);
     }
 }
 
 fn snapshots(dir: PathBuf) {
-    use neo::testing::Harness;
     use neo::{Modifiers, Point};
     std::fs::create_dir_all(&dir).expect("create snapshot dir");
     for (name, dark) in [("editor-light", false), ("editor-dark", true), ("editor-insert", false), ("editor-recording", true), ("editor-helix", true), ("editor-menu", false), ("editor-settings", false)] {
@@ -1523,7 +1758,7 @@ fn snapshots(dir: PathBuf) {
         if name == "editor-helix" {
             app.update(Msg::Keys(2));
         }
-        let mut h = Harness::new(app, Size::new(1280.0, 820.0)).expect("GPU");
+        let mut h = neo::testing::reactive(Code { desktop: Desktop::load(), code: app }, Size::new(1280.0, 820.0)).expect("GPU");
         // Focus the editor, then use Vim keys: move down, select to the end of a word.
         h.click(Point::new(700.0, 300.0));
         match name {
@@ -1542,7 +1777,7 @@ fn snapshots(dir: PathBuf) {
                 h.click(Point::new(24.0, 23.0));
                 h.move_to(Point::new(60.0, 110.0));
             }
-            "editor-settings" => h.app_mut().update(Msg::Desktop(neo_desktop::DesktopMsg::OpenSettings)),
+            "editor-settings" => h.app_mut().send(Msg::Desktop(neo_desktop::DesktopMsg::OpenSettings)),
             // Helix: a cursor on each of four lines, mid-way through typing.
             "editor-helix" => h.type_text("12GwCCCi"),
             _ => h.type_text("qad2"),
@@ -1555,10 +1790,110 @@ fn snapshots(dir: PathBuf) {
 
 #[cfg(test)]
 mod tests {
-    use neo::testing::Harness;
+    use std::marker::PhantomData;
+    use std::ops::{Deref, DerefMut};
+
     use neo::{Modifiers, Point};
 
     use super::*;
+
+    /// NeoCode running in the reactive harness: read and changed as the
+    /// NeoCode it holds, which `update` changes by sending a message
+    /// through the network, as a widget would.
+    struct Harness<A>(neo::testing::ReactiveHarness<Code>, PhantomData<A>);
+
+    impl Harness<NeoCode> {
+        fn new(app: impl Into<Code>, size: Size) -> Result<Self, String> {
+            neo::testing::reactive(app.into(), size).map(|h| Self(h, PhantomData))
+        }
+
+        fn app(&self) -> &NeoCode {
+            self
+        }
+
+        fn app_mut(&mut self) -> &mut Self {
+            self
+        }
+
+        fn update(&mut self, m: Msg) {
+            self.0.app_mut().send(m);
+        }
+
+        fn desktop(&self) -> &Desktop {
+            // Sound as `Driver::app` is: every transaction runs from a
+            // `&mut self` method of the harness, and none can while this
+            // borrow of it lives.
+            unsafe { self.0.app().handle().shared.desktop.get_unguarded() }
+        }
+
+        fn theme(&self) -> Theme {
+            self.0.style().get::<Theme>().copied().unwrap_or_default()
+        }
+
+        fn render(&mut self, scale: f32) -> Vec<u8> {
+            self.0.render(scale)
+        }
+
+        fn key(&mut self, key: Key, modifiers: Modifiers) {
+            self.0.key(key, modifiers);
+        }
+
+        fn type_text(&mut self, text: &str) {
+            self.0.type_text(text);
+        }
+
+        fn click(&mut self, p: Point) {
+            self.0.click(p);
+        }
+
+        fn move_to(&mut self, p: Point) {
+            self.0.move_to(p);
+        }
+
+        fn advance(&mut self, d: Duration) {
+            self.0.advance(d);
+        }
+
+        fn save_png(&mut self, path: impl AsRef<Path>, scale: f32) -> std::io::Result<()> {
+            self.0.save_png(path, scale)
+        }
+
+        fn set_modifiers(&mut self, m: Modifiers) {
+            self.0.set_modifiers(m);
+        }
+
+        fn cursor(&self) -> neo::CursorIcon {
+            self.0.cursor()
+        }
+
+        fn event(&mut self, e: neo::Event) -> neo::Status {
+            self.0.event(e)
+        }
+    }
+
+    impl Deref for Harness<NeoCode> {
+        type Target = NeoCode;
+
+        fn deref(&self) -> &NeoCode {
+            // Sound for the reason `desktop` is.
+            unsafe { self.0.app().handle().code.get_unguarded() }
+        }
+    }
+
+    impl DerefMut for Harness<NeoCode> {
+        fn deref_mut(&mut self) -> &mut NeoCode {
+            // The view is built again, as after any change made from outside.
+            let _ = self.0.app_mut();
+            // Sound for the same reason, and `&mut self` excludes every other borrow.
+            unsafe { self.0.app().handle().code.get_mut_unguarded() }
+        }
+    }
+
+    impl From<NeoCode> for Code {
+        fn from(code: NeoCode) -> Self {
+            Code { desktop: Desktop::load(), code }
+        }
+    }
 
     /// The sample project with the editor focused.
     fn editing(keys: usize) -> Harness<NeoCode> {
@@ -1786,31 +2121,29 @@ mod tests {
 
     /// The sample project with its own settings kept in a scratch file, so
     /// tests never touch the real ones.
-    fn with_scratch_settings(name: &str) -> NeoCode {
-        let mut app = NeoCode::sample();
+    fn with_scratch_settings(name: &str) -> Code {
         let path = std::env::temp_dir().join(format!("neo-code-test-{}-{name}", std::process::id())).join("app.conf");
         let _ = std::fs::remove_file(&path);
-        app.desktop = Desktop::with_prefs_file(path);
-        app
+        Code { desktop: Desktop::with_prefs_file(path), code: NeoCode::sample() }
     }
 
     #[test]
     fn settings_open_from_the_menu_shortcut_and_block_the_editor() {
         let cmd = Modifiers { logo: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Default::default() };
         let mut app = with_scratch_settings("panel");
-        app.update(Msg::Keys(0));
+        app.code.update(Msg::Keys(0));
         let mut h = Harness::new(app, Size::new(1280.0, 820.0)).unwrap();
         h.click(Point::new(700.0, 300.0));
         let before = lines(&h);
         h.key(Key::Character(",".into()), cmd);
-        assert!(h.app().desktop.settings_open);
+        assert!(h.desktop().settings_open);
         h.type_text("zzz");
         assert_eq!(lines(&h), before, "typing does not reach the file behind the panel");
         h.click(Point::new(100.0, 700.0));
-        assert!(!h.app().desktop.settings_open, "a click outside the panel closes it");
+        assert!(!h.desktop().settings_open, "a click outside the panel closes it");
         h.key(Key::Character(",".into()), cmd);
         h.key(Key::Escape, Modifiers::default());
-        assert!(!h.app().desktop.settings_open, "and so does Escape");
+        assert!(!h.desktop().settings_open, "and so does Escape");
     }
 
     #[test]
@@ -1827,7 +2160,7 @@ mod tests {
         h.app_mut().update(Msg::Desktop(neo_desktop::DesktopMsg::Glass(false)));
         assert_eq!(alpha(&mut h), 255, "solid once this app opts out");
         assert!(!h.theme().glass.enabled);
-        assert!(h.app().desktop.appearance.glass.enabled, "and only this app changed");
+        assert!(h.desktop().appearance.glass.enabled, "and only this app changed");
     }
 
     use crate::lsp::testing::Sink;
@@ -3026,5 +3359,88 @@ mod tests {
         assert_eq!(label(&h), Some("NOR"));
         h.app_mut().update(Msg::Keys(0));
         assert_eq!(label(&h), None);
+    }
+
+    #[test]
+    fn rules_in_the_settings_file_follow_the_file_in_front_and_the_editors_mode() {
+        let dir = project("rules");
+        let config = dir.parent().unwrap().join("rules-config");
+        let file = settings::user_file(&config);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let host = neo_desktop::control::shape::Machine::this().host;
+        std::fs::write(
+            &file,
+            format!("[editor]\nfontSize = 14\n\n[[rule]]\nwhen = {{ path = \"*.md\" }}\nset = {{ editor.fontSize = 18 }}\n\n[[rule]]\nwhen = {{ mode = \"insert\" }}\nset = {{ editor.hover.enabled = false }}\n\n[when.host.\"{host}\"]\neditor.tabSize = 2\n"),
+        )
+        .unwrap();
+        let mut app = NeoCode::folder(&dir);
+        app.config = Some(config.clone());
+        app.load_settings();
+        let mut h = Harness::new(app, Size::new(1280.0, 820.0)).unwrap();
+        let known = |h: &Harness<NeoCode>| h.0.app().handle().known.sample();
+        // This computer's block holds everywhere.
+        assert_eq!((h.settings.font_size, h.settings.tab_size), (14.0, 2));
+        let node = |h: &Harness<NeoCode>, name: &str| h.nodes.iter().position(|n| n.name == name).unwrap();
+        let lib = node(&h, "lib.rs");
+        h.update(Msg::Open(lib));
+        assert!(known(&h)["path"].as_str().unwrap().ends_with("src/lib.rs"), "{:?}", known(&h));
+        assert_eq!(known(&h)["mode"], "normal");
+        assert_eq!(h.settings.font_size, 14.0, "the rule is for Markdown files only");
+        // `[[rule]] when = { path = "*.md" }` holds while a Markdown file is in front.
+        let notes = node(&h, "notes.md");
+        h.update(Msg::Open(notes));
+        assert_eq!(h.settings.font_size, 18.0);
+        h.update(Msg::Select(0));
+        assert_eq!(h.settings.font_size, 14.0, "and no longer once another is");
+        // A rule can hold of the editor's mode: hovering is off while typing.
+        assert!(h.settings.hover);
+        h.click(Point::new(700.0, 300.0));
+        h.type_text("i");
+        assert_eq!(known(&h)["mode"], "insert");
+        assert!(!h.settings.hover);
+        h.key(Key::Escape, Modifiers::default());
+        assert!(h.settings.hover, "back in Normal mode");
+        assert_eq!(h.settings.tab_size, 2, "the computer's own block still holds");
+        // A rule changed in the file is followed at the next look at the files.
+        std::thread::sleep(Duration::from_millis(20));
+        let text = std::fs::read_to_string(&file).unwrap().replace("editor.fontSize = 18", "editor.fontSize = 22");
+        std::fs::write(&file, text).unwrap();
+        h.update(Msg::Select(1));
+        for _ in 0..10 {
+            if h.settings.font_size == 22.0 {
+                break;
+            }
+            h.advance(Duration::from_millis(400));
+        }
+        assert_eq!(h.settings.font_size, 22.0);
+        let _ = std::fs::remove_dir_all(config);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn what_is_done_with_files_is_said_as_events() {
+        let mut h = Harness::new(NeoCode::sample(), Size::new(1280.0, 820.0)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.0.app().handle().shared.control.with(|c| c.watch(tx));
+        let solar = h.tabs.iter().position(|t| t.path == "src/solar.rs").unwrap();
+        h.update(Msg::Close(solar));
+        h.update(Msg::Save);
+        let said: Vec<String> = rx.try_iter().collect();
+        assert!(said.iter().any(|e| e.contains("\"code.closed\"") && e.contains("solar.rs")), "{said:?}");
+        assert!(said.iter().any(|e| e.contains("\"code.saved\"")), "{said:?}");
+    }
+
+    #[test]
+    fn the_desktops_look_reaches_the_editor_as_it_changes() {
+        let mut app = with_scratch_settings("desk");
+        app.desktop.appearance.scheme = neo_desktop::SchemePref::Dark;
+        let mut h = Harness::new(app, Size::new(1280.0, 820.0)).unwrap();
+        h.render(1.0);
+        // What the editor works its colours out from is the desktop it runs with, not the one it was made with.
+        assert!(h.desk.prefers_dark && h.is_dark());
+        assert_eq!(h.theme().scheme, Scheme::Dark);
+        h.update(Msg::ToggleScheme);
+        h.render(1.0);
+        assert!(!h.is_dark() && h.theme().scheme == Scheme::Light, "the sun and moon button wins for this window");
     }
 }
