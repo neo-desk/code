@@ -2472,21 +2472,21 @@ pub(crate) mod tests {
         let changed: Vec<usize> = plain.chunks(4).zip(marked.chunks(4)).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i / 1280).collect();
         let (top, bottom) = (*changed.first().unwrap(), *changed.last().unwrap());
         assert!(bottom - top < 30 && (top as f32 - spot.y).abs() < 30.0, "rows {top} to {bottom}, around {}", spot.y);
-        // As it was, that is, at some moment of the caret's blinking.
-        let as_before = |s: &mut Served| {
+        // Drawn like this, that is, at some moment of the caret's blinking.
+        let drawn_as = |s: &mut Served, picture: &[u8]| {
             (0..25).any(|_| {
                 std::thread::sleep(Duration::from_millis(60));
-                s.h.render(1.0) == plain
+                s.h.render(1.0) == picture
             })
         };
         // Letting go of the key puts it back, as does moving off the word.
         s.h.set_modifiers(Modifiers::default());
-        assert!(as_before(&mut s));
+        assert!(drawn_as(&mut s, &plain));
         s.h.set_modifiers(Modifiers { logo: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Default::default() });
         s.h.move_to(Point::new(spot.x, spot.y + 200.0));
-        assert!(as_before(&mut s));
+        assert!(drawn_as(&mut s, &plain));
         s.h.move_to(spot);
-        assert!(s.h.render(1.0) == marked);
+        assert!(drawn_as(&mut s, &marked));
         s.h.click(spot);
         let ask = s.request("textDocument/definition");
         assert_eq!(ask["params"]["position"]["line"], 1);
