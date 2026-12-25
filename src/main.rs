@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+mod agent;
 mod dap;
 mod debug;
 mod git;
@@ -278,20 +279,22 @@ struct NeoCode {
     /// What happened, for `neo watch` and the hooks, said once the message
     /// that made it happen has been handled.
     told: RefCell<Vec<(&'static str, Value)>>,
+    /// The Agent panel beside the editor: Claude Code, for now.
+    agent: agent::host::Pane,
 }
 
 /// What NeoCode needs of the desktop's appearance: its themes, and whether
-/// it is set to dark.
+/// it is dark now, set so or following the system.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Desk {
     light: Theme,
     dark: Theme,
-    prefers_dark: bool,
+    dark_now: bool,
 }
 
 impl Desk {
-    fn of(d: &Desktop) -> Self {
-        Self { light: d.theme(Scheme::Light), dark: d.theme(Scheme::Dark), prefers_dark: d.appearance.scheme == neo_desktop::SchemePref::Dark }
+    fn of(d: &Desktop, system: Scheme) -> Self {
+        Self { light: d.theme(Scheme::Light), dark: d.theme(Scheme::Dark), dark_now: d.theme(system).scheme == Scheme::Dark }
     }
 
     /// The window's theme: the desktop's for the system's scheme, coloured
@@ -398,6 +401,8 @@ enum Msg {
     CloseActive,
     /// Set or clear a breakpoint on the caret's line.
     BreakpointHere,
+    /// Something for the Agent panel.
+    Agent(agent::PanelMsg),
 }
 
 /// A tab counted from 1, as people count them, made an index.
@@ -430,6 +435,9 @@ fn commands() -> Commands<Msg> {
         .add("side.explorer", "Shows the Explorer in the side pane, or puts the pane away if it is showing.", || Msg::Page(side::Page::Explorer))
         .add("side.source-control", "Shows Source Control in the side pane, or puts the pane away if it is showing.", || Msg::Page(side::Page::SourceControl))
         .add("terminal.toggle", "Shows the terminal under the editor, or puts it away.", || Msg::ToggleTerminal)
+        .add("agent.toggle", "Shows the Agent panel, to talk to Claude Code about the open folder, or puts it away.", || Msg::Agent(agent::PanelMsg::Toggle))
+        .add("agent.stop", "Stops what the agent is doing.", || Msg::Agent(agent::PanelMsg::Stop))
+        .add("agent.new", "Starts a new conversation with the agent.", || Msg::Agent(agent::PanelMsg::New))
         .add("appearance.toggle", "Makes the window dark if it is light, and light if it is dark.", || Msg::ToggleScheme)
         .with("keymap", "standard|vim|helix", "Edits with standard keys, or Vim's or Helix's.", |a| {
             let name = a.text(0)?;
@@ -488,7 +496,7 @@ impl NeoCode {
             }
             nodes.push(Node { name: parts[parts.len() - 1].into(), path: path.to_string(), depth: parts.len() - 1, dir: false, expanded: false, source: Some(Source::Memory(text)) });
         }
-        let mut app = Self { project: "aurora".into(), nodes, tabs: vec![], active: None, dark: None, toast: None, keymap: Keymap::Vim, root: None, desk: Desk::of(&Desktop::load()), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], files: Map::new(), over: Map::new(), config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default(), told: RefCell::new(vec![]) };
+        let mut app = Self { project: "aurora".into(), nodes, tabs: vec![], active: None, dark: None, toast: None, keymap: Keymap::Vim, root: None, desk: Desk::of(&Desktop::load(), Scheme::Light), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], files: Map::new(), over: Map::new(), config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default(), told: RefCell::new(vec![]), agent: Default::default() };
         for p in ["src/main.rs", "src/solar.rs", "Cargo.toml"] {
             if let Some(i) = app.nodes.iter().position(|n| n.path == p) {
                 app.update(Msg::Open(i));
@@ -527,9 +535,9 @@ impl NeoCode {
     }
 
     fn folder(root: &Path) -> Self {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let root = lsp::real(&root);
         let (project, nodes) = Self::load(&root);
-        Self { project, nodes, tabs: vec![], active: None, dark: None, toast: None, keymap: Keymap::Vim, root: Some(root), desk: Desk::of(&Desktop::load()), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], files: Map::new(), over: Map::new(), config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default(), told: RefCell::new(vec![]) }
+        Self { project, nodes, tabs: vec![], active: None, dark: None, toast: None, keymap: Keymap::Vim, root: Some(root), desk: Desk::of(&Desktop::load(), Scheme::Light), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], files: Map::new(), over: Map::new(), config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default(), told: RefCell::new(vec![]), agent: Default::default() }
     }
 
     /// The folder a file belongs to: the nearest one above it that looks
@@ -544,7 +552,7 @@ impl NeoCode {
 
     /// Starts on a folder, or on a file with its project open around it.
     fn at(path: &Path) -> Self {
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let path = lsp::real(&path);
         if path.is_dir() {
             return Self::folder(&path);
         }
@@ -593,7 +601,7 @@ impl NeoCode {
             self.toast = Some("Save or close your changed files before opening another folder.".into());
             return;
         }
-        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let dir = lsp::real(&dir);
         if !dir.is_dir() {
             self.toast = Some(format!("{} is not a folder.", dir.display()));
             return;
@@ -634,7 +642,7 @@ impl NeoCode {
     /// Opens what was dropped on the window: a folder as the project, or a
     /// file in a tab, switching to the file's folder if it is not in this one.
     fn open_dropped(&mut self, path: &Path) {
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let path = lsp::real(&path);
         if path.is_dir() {
             return self.open_folder(&path);
         }
@@ -683,9 +691,10 @@ fn file_icon(name: &str) -> neo::theme::Icon {
 }
 
 impl NeoCode {
-    /// Whether the window is dark: the override if set, else the desktop setting.
+    /// Whether the window is dark: the override if set, else the desktop
+    /// setting, which may be to follow the system.
     fn is_dark(&self) -> bool {
-        self.dark.unwrap_or(self.desk.prefers_dark)
+        self.dark.unwrap_or(self.desk.dark_now)
     }
 }
 
@@ -855,6 +864,7 @@ impl NeoCode {
             }
             Msg::Jump => self.ask(intel::Ask::Definition),
             Msg::PopupKey(key) => self.popup_key(key),
+            Msg::Agent(m) => self.agent_update(m),
             Msg::Keys(i) => {
                 self.keymap = KEYMAPS.get(i).map_or(Keymap::Plain, |(k, _)| *k);
                 for t in &mut self.tabs {
@@ -964,7 +974,11 @@ impl NeoCode {
     fn known(&self) -> Known {
         let mut known = Known::new();
         if let Some(t) = self.active_tab() {
-            known = known.with("path", t.disk.as_ref().map_or_else(|| t.path.clone(), |d| d.to_string_lossy().into_owned()));
+            known = known.with("path", t.disk.as_ref().map_or_else(|| t.path.clone(), |d| {
+                // Written with `/` in a rule, on every system.
+                let path = d.to_string_lossy();
+                if cfg!(windows) { path.replace('\\', "/") } else { path.into_owned() }
+            }));
         }
         if let Some(mode) = self.mode() {
             known = known.with("mode", mode);
@@ -1021,7 +1035,7 @@ impl NeoCode {
                     .separator()
                     .push(MenuEntry::new("Toggle Breakpoint  (F9)", Msg::Margin(self.active_tab().map_or(0, |t| t.doc.cursor().line))).enabled(file_open))
             },
-            keys.fold(Menu::new("View").push(MenuEntry::new(if self.side_shown { "Hide Side Pane" } else { "Show Side Pane" }, Msg::ToggleSide).shortcut(Shortcut::command("b"))).push(MenuEntry::new("Explorer", Msg::Page(side::Page::Explorer)).shortcut(Shortcut::command("e").shift())).push(MenuEntry::new("Source Control", Msg::Page(side::Page::SourceControl)).shortcut(Shortcut::command("g").shift())).separator().push(MenuEntry::new(if self.terminal_shown { "Hide Terminal  (Ctrl+Tab)" } else { "Terminal  (Ctrl+Tab)" }, Msg::ToggleTerminal)).push(MenuEntry::new(if self.is_dark() { "Light Appearance" } else { "Dark Appearance" }, Msg::ToggleScheme)).separator(), Menu::push),
+            keys.fold(Menu::new("View").push(MenuEntry::new(if self.side_shown { "Hide Side Pane" } else { "Show Side Pane" }, Msg::ToggleSide).shortcut(Shortcut::command("b"))).push(MenuEntry::new("Explorer", Msg::Page(side::Page::Explorer)).shortcut(Shortcut::command("e").shift())).push(MenuEntry::new("Source Control", Msg::Page(side::Page::SourceControl)).shortcut(Shortcut::command("g").shift())).separator().push(MenuEntry::new(if self.terminal_shown { "Hide Terminal  (Ctrl+Tab)" } else { "Terminal  (Ctrl+Tab)" }, Msg::ToggleTerminal)).push(MenuEntry::new(if self.agent.shown() { "Hide Agent" } else { "Agent" }, Msg::Agent(agent::PanelMsg::Toggle)).shortcut(Shortcut::command("l"))).push(MenuEntry::new(if self.is_dark() { "Light Appearance" } else { "Dark Appearance" }, Msg::ToggleScheme)).separator(), Menu::push),
         ]
     }
 
@@ -1081,8 +1095,9 @@ impl NeoCode {
                 })
                 .push(Divider::vertical());
         }
-        let body = body.push(self.main());
-        let all = column().width(Length::Fill).height(Length::Fill).push(body).push(Divider::horizontal()).push(self.status_bar());
+        let body = body.push(self.main()).push_if(self.agent.shown(), || row().height(Length::Fill).push(Divider::vertical()).push(self.agent_view()).into());
+        // Lines set the whole off from the top bar and from the status bar.
+        let all = column().width(Length::Fill).height(Length::Fill).push(Divider::horizontal()).push(body).push(Divider::horizontal()).push(self.status_bar());
         mouse_area(all).on_drop(Msg::Dropped).into()
     }
 }
@@ -1514,10 +1529,11 @@ impl NeoCode {
             .align(Align::Center)
             .spacing(12.0)
             .push(left)
-            .push(Space::fill_x())
-            .push_if(server.is_some(), || {
-                let (label, tone) = server.clone().unwrap_or_default();
-                text(label).role(TextRole::Caption).tone(tone).no_wrap().into()
+            // What the server says has the room that is left, and is cut short
+            // where that is little: the buttons after it stay in the window.
+            .push(match server {
+                Some((label, tone)) => container(text(label).role(TextRole::Caption).tone(tone).no_wrap()).width(Length::Fill).align_x(Align::End).into(),
+                None => Element::from(Space::fill_x()),
             })
             // Click to go on to the next set of keys.
             .push(Button::new(text(format!("{} keys", KEYMAPS[keys].1)).role(TextRole::Caption)).kind(ButtonKind::Ghost).padding([8.0, 3.0]).radius(5.0).on_press(Msg::Keys((keys + 1) % KEYMAPS.len())))
@@ -1622,7 +1638,7 @@ impl Reactive for Code {
 
         // The desktop's look, which the editor's own colours are worked out
         // from, as it is when NeoCode starts and each time it changes.
-        let desk = shared.desktop.map(Desk::of);
+        let desk = shared.desktop.map_with(&neo::system_scheme(&io.scheme), Desk::of);
         {
             let back = back.clone();
             let kept = changes(&mut keep, &desk, &any).listen(move |d| back.send(Msg::Desk(d)));
@@ -1789,7 +1805,7 @@ fn snapshots(dir: PathBuf) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::marker::PhantomData;
     use std::ops::{Deref, DerefMut};
 
@@ -1800,73 +1816,73 @@ mod tests {
     /// NeoCode running in the reactive harness: read and changed as the
     /// NeoCode it holds, which `update` changes by sending a message
     /// through the network, as a widget would.
-    struct Harness<A>(neo::testing::ReactiveHarness<Code>, PhantomData<A>);
+    pub(crate) struct Harness<A>(neo::testing::ReactiveHarness<Code>, PhantomData<A>);
 
     impl Harness<NeoCode> {
-        fn new(app: impl Into<Code>, size: Size) -> Result<Self, String> {
+        pub(crate) fn new(app: impl Into<Code>, size: Size) -> Result<Self, String> {
             neo::testing::reactive(app.into(), size).map(|h| Self(h, PhantomData))
         }
 
-        fn app(&self) -> &NeoCode {
+        pub(crate) fn app(&self) -> &NeoCode {
             self
         }
 
-        fn app_mut(&mut self) -> &mut Self {
+        pub(crate) fn app_mut(&mut self) -> &mut Self {
             self
         }
 
-        fn update(&mut self, m: Msg) {
+        pub(crate) fn update(&mut self, m: Msg) {
             self.0.app_mut().send(m);
         }
 
-        fn desktop(&self) -> &Desktop {
+        pub(crate) fn desktop(&self) -> &Desktop {
             // Sound as `Driver::app` is: every transaction runs from a
             // `&mut self` method of the harness, and none can while this
             // borrow of it lives.
             unsafe { self.0.app().handle().shared.desktop.get_unguarded() }
         }
 
-        fn theme(&self) -> Theme {
+        pub(crate) fn theme(&self) -> Theme {
             self.0.style().get::<Theme>().copied().unwrap_or_default()
         }
 
-        fn render(&mut self, scale: f32) -> Vec<u8> {
+        pub(crate) fn render(&mut self, scale: f32) -> Vec<u8> {
             self.0.render(scale)
         }
 
-        fn key(&mut self, key: Key, modifiers: Modifiers) {
+        pub(crate) fn key(&mut self, key: Key, modifiers: Modifiers) {
             self.0.key(key, modifiers);
         }
 
-        fn type_text(&mut self, text: &str) {
+        pub(crate) fn type_text(&mut self, text: &str) {
             self.0.type_text(text);
         }
 
-        fn click(&mut self, p: Point) {
+        pub(crate) fn click(&mut self, p: Point) {
             self.0.click(p);
         }
 
-        fn move_to(&mut self, p: Point) {
+        pub(crate) fn move_to(&mut self, p: Point) {
             self.0.move_to(p);
         }
 
-        fn advance(&mut self, d: Duration) {
+        pub(crate) fn advance(&mut self, d: Duration) {
             self.0.advance(d);
         }
 
-        fn save_png(&mut self, path: impl AsRef<Path>, scale: f32) -> std::io::Result<()> {
+        pub(crate) fn save_png(&mut self, path: impl AsRef<Path>, scale: f32) -> std::io::Result<()> {
             self.0.save_png(path, scale)
         }
 
-        fn set_modifiers(&mut self, m: Modifiers) {
+        pub(crate) fn set_modifiers(&mut self, m: Modifiers) {
             self.0.set_modifiers(m);
         }
 
-        fn cursor(&self) -> neo::CursorIcon {
+        pub(crate) fn cursor(&self) -> neo::CursorIcon {
             self.0.cursor()
         }
 
-        fn event(&mut self, e: neo::Event) -> neo::Status {
+        pub(crate) fn event(&mut self, e: neo::Event) -> neo::Status {
             self.0.event(e)
         }
     }
@@ -2225,6 +2241,27 @@ mod tests {
     }
 
     #[test]
+    fn a_server_still_loading_says_so() {
+        let mut s = Served::new("lsp-loading", "pub fn one() {}\n");
+        let status = |s: &Served| s.h.app().server_status(s.tab()).map(|(said, _)| said);
+        assert_eq!(status(&s).as_deref(), Some("rust-analyzer"));
+        s.says(json!({ "method": "experimental/serverStatus", "params": { "health": "ok", "quiescent": false } }));
+        assert_eq!(status(&s).as_deref(), Some("rust-analyzer is loading…"));
+        // An empty answer meanwhile is put down to that, not to there being nothing.
+        s.sent();
+        s.h.app_mut().update(Msg::Ask(intel::Ask::Hover));
+        let ask = s.request("textDocument/hover");
+        s.says(json!({ "id": ask["id"], "result": null }));
+        assert!(s.h.app().toast.as_deref().is_some_and(|t| t.contains("still loading")), "{:?}", s.h.app().toast);
+        s.says(json!({ "method": "experimental/serverStatus", "params": { "health": "ok", "quiescent": true } }));
+        assert_eq!(status(&s).as_deref(), Some("rust-analyzer"));
+        s.h.app_mut().update(Msg::Ask(intel::Ask::Hover));
+        let ask = s.request("textDocument/hover");
+        s.says(json!({ "id": ask["id"], "result": null }));
+        assert_eq!(s.h.app().toast.as_deref(), Some("Nothing to say about that."));
+    }
+
+    #[test]
     fn opening_and_editing_a_file_keeps_its_server_up_to_date() {
         let mut s = Served::new("lsp-sync", "pub fn one() {}\n");
         let opened = s.sent();
@@ -2435,14 +2472,21 @@ mod tests {
         let changed: Vec<usize> = plain.chunks(4).zip(marked.chunks(4)).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i / 1280).collect();
         let (top, bottom) = (*changed.first().unwrap(), *changed.last().unwrap());
         assert!(bottom - top < 30 && (top as f32 - spot.y).abs() < 30.0, "rows {top} to {bottom}, around {}", spot.y);
+        // Drawn like this, that is, at some moment of the caret's blinking.
+        let drawn_as = |s: &mut Served, picture: &[u8]| {
+            (0..25).any(|_| {
+                std::thread::sleep(Duration::from_millis(60));
+                s.h.render(1.0) == picture
+            })
+        };
         // Letting go of the key puts it back, as does moving off the word.
         s.h.set_modifiers(Modifiers::default());
-        assert!(s.h.render(1.0) == plain);
+        assert!(drawn_as(&mut s, &plain));
         s.h.set_modifiers(Modifiers { logo: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Default::default() });
         s.h.move_to(Point::new(spot.x, spot.y + 200.0));
-        assert!(s.h.render(1.0) == plain);
+        assert!(drawn_as(&mut s, &plain));
         s.h.move_to(spot);
-        assert!(s.h.render(1.0) == marked);
+        assert!(drawn_as(&mut s, &marked));
         s.h.click(spot);
         let ask = s.request("textDocument/definition");
         assert_eq!(ask["params"]["position"]["line"], 1);
@@ -2584,7 +2628,7 @@ mod tests {
         std::fs::write(dir.join("src/other.rs"), "fn elsewhere() {}\n").unwrap();
         let mut app = NeoCode::folder(&dir);
         let root = app.root.clone().unwrap();
-        let (file, other) = (root.join("src/lib.rs"), root.join("src/other.rs"));
+        let (file, other) = (root.join("src").join("lib.rs"), root.join("src").join("other.rs"));
         let lib = app.nodes.iter().position(|n| n.name == "lib.rs").unwrap();
         app.update(Msg::Open(lib));
         let mut h = Harness::new(app, Size::new(1280.0, 820.0)).unwrap();
@@ -2756,7 +2800,7 @@ mod tests {
         std::fs::create_dir_all(other.join("src")).unwrap();
         let lib = other.join("src/helpers.rs");
         std::fs::write(&lib, "// helpers\n\npub fn helper() {}\npub fn deeper() {}\n").unwrap();
-        let lib = lib.canonicalize().unwrap();
+        let lib = crate::lsp::real(&lib);
         s.h.app_mut().update(Msg::Edit(Action::Click { pos: Pos::new(1, 11), select: false }));
         assert!(!s.h.app().menus()[2].entries.iter().any(|e| e.label == "Back" && e.message.is_some()), "nowhere to go back to yet");
         s.sent();
@@ -3026,7 +3070,9 @@ mod tests {
         let ask = s.request("textDocument/definition");
         // A file that is not there to open says where it was meant to be.
         s.says(json!({ "id": ask["id"], "result": { "uri": "file:///elsewhere/std.rs", "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 1 } } } }));
-        assert!(s.h.app().toast.as_deref().unwrap().contains("/elsewhere/std.rs"));
+        let toast = s.h.app().toast.clone().unwrap();
+        // Spelt as the system spells paths.
+        assert!(toast.contains(if cfg!(windows) { r"elsewhere\std.rs" } else { "/elsewhere/std.rs" }), "{toast}");
     }
 
     #[test]
@@ -3138,11 +3184,39 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(500));
         }
-        let Some(EditorPopup::Text(text)) = h.app().editor_popup(h.app().active_tab().unwrap()) else { panic!("no hover") };
+        // Plain, or with its code coloured, as rust-analyzer's usually is.
+        let text = match h.app().editor_popup(h.app().active_tab().unwrap()) {
+            Some(EditorPopup::Text(text)) => text,
+            Some(EditorPopup::Rich(lines)) => lines.into_iter().map(|l| l.text).collect::<Vec<_>>().join("
+"),
+            other => panic!("no hover: {other:?}, {:?}", h.app().toast),
+        };
         assert!(text.contains("answer") && text.contains("u32"), "{text}");
         if let Some(out) = std::env::var_os("NEO_SNAPSHOT_DIR") {
             h.save_png(PathBuf::from(out).join("code-lsp.png"), 1.0).unwrap();
         }
+    }
+
+    #[test]
+    fn the_disk_is_looked_through_for_servers_once_not_at_every_view() {
+        let dir = project("summary-once");
+        let program = dir.join(if cfg!(windows) { "rust-analyzer.exe" } else { "rust-analyzer" });
+        std::fs::write(&program, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut app = NeoCode::folder(&dir);
+        app.update(Msg::LspDirs(vec![dir.clone()]));
+        let first = app.servers_summary();
+        assert!(first.starts_with("Found: rust-analyzer."), "{first}");
+        // Gone from the disk, it is still in what was worked out: nothing looks again.
+        std::fs::remove_file(&program).unwrap();
+        assert_eq!(app.servers_summary(), first);
+        // Told where to look afresh, it does.
+        app.update(Msg::LspDirs(vec![dir.clone()]));
+        assert!(app.servers_summary().starts_with("None found."));
     }
 
     #[test]
@@ -3437,7 +3511,7 @@ mod tests {
         let mut h = Harness::new(app, Size::new(1280.0, 820.0)).unwrap();
         h.render(1.0);
         // What the editor works its colours out from is the desktop it runs with, not the one it was made with.
-        assert!(h.desk.prefers_dark && h.is_dark());
+        assert!(h.desk.dark_now && h.is_dark());
         assert_eq!(h.theme().scheme, Scheme::Dark);
         h.update(Msg::ToggleScheme);
         h.render(1.0);
