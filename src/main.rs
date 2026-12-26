@@ -18,6 +18,7 @@ mod dap;
 mod debug;
 mod git;
 mod intel;
+mod jobs;
 mod lsp;
 mod runner;
 mod settings;
@@ -267,6 +268,8 @@ struct NeoCode {
     /// A shell under the editor, once it has been asked for.
     terminal: Option<neo_term::Shell>,
     terminal_shown: bool,
+    /// Whether a command was running in that shell when last looked at.
+    terminal_busy: bool,
     /// Raised to hand the keyboard back to the editor.
     editor_focus: u64,
     /// Where jumps to definitions were made from, the latest last: the
@@ -472,6 +475,59 @@ fn commands() -> Commands<Msg> {
         .desktop(Msg::Desktop)
 }
 
+/// What a restart would lose, or cut short, as NeoCode stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Losing {
+    /// A file has changes that are not saved.
+    unsaved: bool,
+    /// What was run from a lens is still running.
+    running: bool,
+    /// A program is being debugged, or built to be.
+    debugging: bool,
+    /// Claude is working on a question.
+    agent: bool,
+    /// Git is committing, pushing or pulling.
+    git: bool,
+    /// A command is running in the terminal under the editor.
+    terminal: bool,
+}
+
+/// What a restart waits for, read after "restarts once", or `None` for
+/// a restart to go ahead.
+fn restart_hold(losing: &Losing) -> Option<String> {
+    let Losing { unsaved, running, debugging, agent, git, terminal } = *losing;
+    let waits: Vec<&str> = [
+        (unsaved, "your changes are saved"),
+        (running, "the command you ran finishes"),
+        (debugging, "debugging ends"),
+        (agent, "Claude finishes"),
+        (git, "git finishes"),
+        (terminal, "the command running in the terminal finishes"),
+    ]
+    .into_iter()
+    .filter_map(|(holds, why)| holds.then_some(why))
+    .collect();
+    match waits.split_last() {
+        None => None,
+        Some((last, [])) => Some((*last).to_owned()),
+        Some((last, rest)) => Some(format!("{} and {last}", rest.join(", "))),
+    }
+}
+
+impl NeoCode {
+    /// What a restart would lose now.
+    fn losing(&self) -> Losing {
+        Losing {
+            unsaved: self.tabs.iter().any(Tab::dirty),
+            running: self.run.as_ref().is_some_and(|r| r.status == runner::Status::Running),
+            debugging: self.debug.as_ref().is_some_and(|d| !d.over()),
+            agent: self.agent.panel.working(),
+            git: self.source.busy.is_some(),
+            terminal: self.terminal_busy,
+        }
+    }
+}
+
 /// What an event says of a tab: its file, its whole path if it is on
 /// disk, and its language.
 fn tab_fields(t: &Tab) -> serde_json::Value {
@@ -496,7 +552,7 @@ impl NeoCode {
             }
             nodes.push(Node { name: parts[parts.len() - 1].into(), path: path.to_string(), depth: parts.len() - 1, dir: false, expanded: false, source: Some(Source::Memory(text)) });
         }
-        let mut app = Self { project: "aurora".into(), nodes, tabs: vec![], active: None, dark: None, toast: None, keymap: Keymap::Vim, root: None, desk: Desk::of(&Desktop::load(), Scheme::Light), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], files: Map::new(), over: Map::new(), config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default(), told: RefCell::new(vec![]), agent: Default::default() };
+        let mut app = Self { project: "aurora".into(), nodes, tabs: vec![], active: None, dark: None, toast: None, keymap: Keymap::Vim, root: None, desk: Desk::of(&Desktop::load(), Scheme::Light), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], files: Map::new(), over: Map::new(), config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, terminal_busy: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default(), told: RefCell::new(vec![]), agent: Default::default() };
         for p in ["src/main.rs", "src/solar.rs", "Cargo.toml"] {
             if let Some(i) = app.nodes.iter().position(|n| n.path == p) {
                 app.update(Msg::Open(i));
@@ -537,7 +593,7 @@ impl NeoCode {
     fn folder(root: &Path) -> Self {
         let root = lsp::real(&root);
         let (project, nodes) = Self::load(&root);
-        Self { project, nodes, tabs: vec![], active: None, dark: None, toast: None, keymap: Keymap::Vim, root: Some(root), desk: Desk::of(&Desktop::load(), Scheme::Light), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], files: Map::new(), over: Map::new(), config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default(), told: RefCell::new(vec![]), agent: Default::default() }
+        Self { project, nodes, tabs: vec![], active: None, dark: None, toast: None, keymap: Keymap::Vim, root: Some(root), desk: Desk::of(&Desktop::load(), Scheme::Light), servers: intel::Servers::default(), run: None, runs: 0, runs_commands: !cfg!(test), settings: Default::default(), settings_seen: [None, None], files: Map::new(), over: Map::new(), config: None, recent: vec![], debug: None, debugs: 0, breakpoints: Default::default(), asking: None, debug_args: Default::default(), meadow: None, terminal: None, terminal_shown: false, terminal_busy: false, editor_focus: 0, jumps: vec![], page: side::Page::Explorer, side_shown: true, source: Default::default(), told: RefCell::new(vec![]), agent: Default::default() }
     }
 
     /// The folder a file belongs to: the nearest one above it that looks
@@ -1071,11 +1127,20 @@ impl NeoCode {
 
     fn update(&mut self, m: Msg) {
         let before = self.shape();
+        let poll = matches!(m, Msg::Poll);
         self.apply(m);
         // What is open changed: remember it for next time.
         if self.shape() != before {
             self.save_workspace();
         }
+        // Whether a command runs in the terminal is looked at as often as
+        // the settings files are, not with every message.
+        if poll {
+            self.terminal_busy = self.terminal.as_ref().is_some_and(neo_term::Shell::running) && jobs::command_running();
+        }
+        // A restart from NeoToolbox, or after an update, waits while it
+        // would lose something; this says what, as things are now.
+        neo_desktop::update::hold_restart(restart_hold(&self.losing()).as_deref());
     }
 
 }
@@ -2079,6 +2144,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_restart_waits_for_each_thing_it_would_lose() {
+        let none = Losing::default();
+        assert_eq!(restart_hold(&none), None, "nothing to lose: a restart goes ahead");
+        assert_eq!(restart_hold(&Losing { unsaved: true, ..none }).as_deref(), Some("your changes are saved"));
+        assert_eq!(restart_hold(&Losing { running: true, ..none }).as_deref(), Some("the command you ran finishes"));
+        assert_eq!(restart_hold(&Losing { debugging: true, ..none }).as_deref(), Some("debugging ends"));
+        assert_eq!(restart_hold(&Losing { agent: true, ..none }).as_deref(), Some("Claude finishes"));
+        assert_eq!(restart_hold(&Losing { git: true, ..none }).as_deref(), Some("git finishes"));
+        assert_eq!(restart_hold(&Losing { terminal: true, ..none }).as_deref(), Some("the command running in the terminal finishes"));
+        assert_eq!(restart_hold(&Losing { unsaved: true, agent: true, ..none }).as_deref(), Some("your changes are saved and Claude finishes"));
+        assert_eq!(restart_hold(&Losing { unsaved: true, git: true, terminal: true, ..none }).as_deref(), Some("your changes are saved, git finishes and the command running in the terminal finishes"));
+    }
+
+    #[test]
+    fn unsaved_changes_hold_a_restart_until_they_are_saved() {
+        let dir = project("restart-hold");
+        let mut app = NeoCode::sample();
+        app.update(Msg::Folder(dir));
+        app.update(Msg::Keys(0));
+        assert_eq!(app.losing(), Losing::default());
+        let lib = app.nodes.iter().position(|n| n.name == "lib.rs").unwrap();
+        app.update(Msg::Open(lib));
+        app.update(Msg::Edit(Action::Insert("x".into())));
+        assert_eq!(app.losing(), Losing { unsaved: true, ..Default::default() });
+        app.update(Msg::Save);
+        assert_eq!(app.losing(), Losing::default(), "saved: nothing is lost now");
+        // Asking git for something holds it until git has answered.
+        app.source.busy = Some("Pushing…".into());
+        assert_eq!(app.losing(), Losing { git: true, ..Default::default() });
+        app.source.busy = None;
+        // A command seen running in the terminal, at the last look.
+        app.terminal_busy = true;
+        assert_eq!(app.losing(), Losing { terminal: true, ..Default::default() });
+    }
+
+    #[test]
     fn dropping_a_folder_or_a_file_opens_it() {
         let dir = project("dropped");
         let mut app = NeoCode::sample();
@@ -3003,11 +3104,15 @@ pub(crate) mod tests {
         s.h.app_mut().toast = None;
         s.h.app_mut().update(Msg::Lens(3, 1));
         match &s.h.app().debug {
-            Some(session) => assert_eq!((session.title.as_str(), session.summary().as_str()), ("debug test adds", "building…")),
+            Some(session) => {
+                assert_eq!((session.title.as_str(), session.summary().as_str()), ("debug test adds", "building…"));
+                assert!(s.h.app().losing().debugging, "a restart waits for debugging");
+            }
             None => assert!(s.h.app().toast.as_deref().is_some_and(|t| t.contains("lldb-dap"))),
         }
         s.h.app_mut().update(Msg::Debug(debug::Step::Stop));
         assert!(s.h.app().debug.is_none());
+        assert!(!s.h.app().losing().debugging);
         s.h.app_mut().update(Msg::Lens(3, 2));
         let sent = s.request("workspace/executeCommand");
         assert_eq!(sent["params"], json!({ "command": "tool.tidy", "arguments": ["x"] }));
@@ -3016,12 +3121,14 @@ pub(crate) mod tests {
         // Running again replaces what was there; closing takes it away.
         s.h.app_mut().update(Msg::RunAgain);
         assert!(s.h.app().run.as_ref().is_some_and(|r| r.id != id && r.status == runner::Status::Running));
+        assert!(s.h.app().losing().running, "a restart waits for what is running");
         s.h.app_mut().update(Msg::RunStop);
         let stopped = s.h.app().run.as_ref().unwrap().id;
         s.h.app_mut().update(Msg::RunEnded(stopped, Some(9)));
         assert_eq!(s.h.app().run.as_ref().unwrap().status, runner::Status::Stopped, "stopped, whatever it exited with");
         s.h.app_mut().update(Msg::RunClose);
         assert!(s.h.app().run.is_none());
+        assert!(!s.h.app().losing().running);
         // Editing asks for the lenses again, since lines have moved.
         s.sent();
         s.h.type_text("x");

@@ -189,12 +189,12 @@ impl Panel {
         !self.real
     }
 
-    // What tests look at.
-    #[cfg(test)]
+    /// Whether Claude is working on a question.
     pub fn working(&self) -> bool {
         self.working
     }
 
+    // What tests look at.
     /// The number of the question being answered, as word about it is tagged.
     #[cfg(test)]
     pub fn turn(&self) -> u64 {
