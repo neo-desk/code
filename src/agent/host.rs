@@ -317,6 +317,7 @@ mod tests {
             assert!(asked[0].prompt.ends_with("</editor>\n\nWhy two?"));
             assert_eq!(said(&h), ["You: Why two?", "Note: With src/lib.rs"]);
             assert!(h.app().agent.panel.working());
+            assert!(h.app().losing().agent, "a restart waits for Claude");
             // Ctrl/Cmd+L again puts it away and hands the keyboard back.
             h.key(Key::Character("l".into()), cmd);
             assert!(!h.app().agent.shown());
@@ -353,6 +354,7 @@ mod tests {
         hear(&mut h, Heard::Done);
         assert_eq!(said(&h), ["You: Rename two to three", "Note: With src/lib.rs, line 2 selected", "Them: Renaming it.", "Tool Edit src/lib.rs Done", "Them: Done."]);
         assert!(!h.app().agent.panel.working());
+        assert!(!h.app().losing().agent, "and goes ahead once Claude is done");
         // Word about a question that is over is dropped.
         hear(&mut h, Heard::Text("late".into()));
         assert_eq!(said(&h).len(), 5);
