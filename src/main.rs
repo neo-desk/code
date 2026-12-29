@@ -30,7 +30,7 @@ use neo::frp::{Behavior, Listener, Mut, Sink};
 use neo::frp::Event as Happens;
 use neo::{Inputs, Outputs, Reactive};
 use neo_desktop::Desktop;
-use neo_desktop::control::{Args, Commands};
+use neo_desktop::control::{Args, Commands, Effect, Reply};
 use neo_desktop::live::{Known, KnownExt, Live};
 use neo_desktop::reactive::Shared;
 use serde_json::{Map, Value, json};
@@ -406,6 +406,11 @@ enum Msg {
     BreakpointHere,
     /// Something for the Agent panel.
     Agent(agent::PanelMsg),
+    /// `code.current`, `code.selection` and `code.tabs`, answered through
+    /// the reply with the editor as it stands.
+    Current(Reply),
+    Selection(Reply),
+    Tabs(Reply),
 }
 
 /// A tab counted from 1, as people count them, made an index.
@@ -418,60 +423,116 @@ fn tab_number(a: &Args, i: usize) -> Result<usize, String> {
 /// file, a hook, or `neo run code.…`.
 fn commands() -> Commands<Msg> {
     Commands::new("neo-code", "code")
-        .with("open", "PATH [LINE]", "Opens the file at PATH, at LINE if given, or the folder at PATH. A relative PATH is in the open folder.", |a| {
+        .with("open", "path: path, line?: integer", "Opens the file at PATH, at LINE if given, or the folder at PATH. A relative PATH is in the open folder.", |a| {
             let line = a.optional(1, Args::number)?.map(|n| (n.max(1.0) as usize) - 1);
             Ok(Msg::OpenPath(a.path(0)?, line))
         })
-        .with("folder.open", "[PATH]", "Opens the folder at PATH in place of this one, or asks which folder to open.", |a| Ok(a.optional(0, Args::path)?.map_or(Msg::OpenFolder, Msg::Folder)))
+        .effect(Effect::Change)
+        .with("folder.open", "path?: path", "Opens the folder at PATH in place of this one, or asks which folder to open.", |a| Ok(a.optional(0, Args::path)?.map_or(Msg::OpenFolder, Msg::Folder)))
+        .effect(Effect::Change)
         .add("save", "Saves the file in front.", || Msg::Save)
-        .with("close", "[N]", "Closes the Nth tab, or the one in front.", |a| Ok(if a.get(0).is_some_and(|v| !v.is_null()) { Msg::Close(tab_number(a, 0)?) } else { Msg::CloseActive }))
-        .with("tab.select", "N", "Brings the Nth tab to the front.", |a| Ok(Msg::Select(tab_number(a, 0)?)))
+        .effect(Effect::Change)
+        // A tab is closed without asking, its changes not saved lost.
+        .with("close", "n?: integer", "Closes the Nth tab, or the one in front.", |a| Ok(if a.get(0).is_some_and(|v| !v.is_null()) { Msg::Close(tab_number(a, 0)?) } else { Msg::CloseActive }))
+        .effect(Effect::Outward)
+        .with("tab.select", "n: integer", "Brings the Nth tab to the front.", |a| Ok(Msg::Select(tab_number(a, 0)?)))
+        .effect(Effect::Change)
         .add("edit.undo", "Undoes the last change to the file in front.", || Msg::Edit(Action::Undo))
+        .effect(Effect::Change)
         .add("edit.redo", "Does again the change last undone.", || Msg::Edit(Action::Redo))
+        .effect(Effect::Change)
         .add("edit.select-all", "Selects the whole of the file in front.", || Msg::Edit(Action::SelectAll))
+        .effect(Effect::Change)
         .add("format", "Has the language server lay out the file in front.", || Msg::Ask(intel::Ask::Format))
+        .effect(Effect::Change)
         .add("hover", "Says what the word at the caret is, as the language server knows it.", || Msg::Ask(intel::Ask::Hover))
+        .effect(Effect::Change)
         .add("goto.definition", "Goes to where the word at the caret is defined.", || Msg::Ask(intel::Ask::Definition))
+        .effect(Effect::Change)
         .add("complete", "Offers ways to finish the word at the caret.", || Msg::Ask(intel::Ask::Complete))
+        .effect(Effect::Change)
         .add("back", "Goes back to where the last jump to a definition was made from.", || Msg::Back)
+        .effect(Effect::Change)
         .add("side.toggle", "Shows the side pane, or puts it away.", || Msg::ToggleSide)
+        .effect(Effect::Change)
         .add("side.explorer", "Shows the Explorer in the side pane, or puts the pane away if it is showing.", || Msg::Page(side::Page::Explorer))
+        .effect(Effect::Change)
         .add("side.source-control", "Shows Source Control in the side pane, or puts the pane away if it is showing.", || Msg::Page(side::Page::SourceControl))
+        .effect(Effect::Change)
         .add("terminal.toggle", "Shows the terminal under the editor, or puts it away.", || Msg::ToggleTerminal)
+        .effect(Effect::Change)
         .add("agent.toggle", "Shows the Agent panel, to talk to Claude Code about the open folder, or puts it away.", || Msg::Agent(agent::PanelMsg::Toggle))
+        .effect(Effect::Change)
+        // Stopping cuts the agent's work short, and a new conversation
+        // forgets the one before: neither can be taken back.
         .add("agent.stop", "Stops what the agent is doing.", || Msg::Agent(agent::PanelMsg::Stop))
+        .effect(Effect::Outward)
         .add("agent.new", "Starts a new conversation with the agent.", || Msg::Agent(agent::PanelMsg::New))
+        .effect(Effect::Outward)
         .add("appearance.toggle", "Makes the window dark if it is light, and light if it is dark.", || Msg::ToggleScheme)
-        .with("keymap", "standard|vim|helix", "Edits with standard keys, or Vim's or Helix's.", |a| {
+        .effect(Effect::Change)
+        // Text, not one of the words: any case is taken, `Helix` as `helix`.
+        .with("keymap", "keys: text", "Edits with standard keys, or Vim's or Helix's: standard, vim or helix.", |a| {
             let name = a.text(0)?;
             KEYMAPS.iter().position(|(_, n)| n.eq_ignore_ascii_case(&name)).map(Msg::Keys).ok_or_else(|| format!("code.keymap takes standard, vim or helix, not {name}"))
         })
-        .with("colours", "NAME", "Colours code by the scheme named NAME, as the Colours setting does.", |a| {
+        .effect(Effect::Change)
+        .with("colours", "name: text", "Colours code by the scheme named NAME, as the Colours setting does.", |a| {
             let name = a.text(0)?;
             neo::Syntax::ALL.iter().position(|s| s.name().eq_ignore_ascii_case(&name)).map(Msg::Colours).ok_or_else(|| format!("code.colours takes one of {}, not {name}", neo::Syntax::ALL.map(|s| s.name().to_ascii_lowercase()).join(", ")))
         })
+        .effect(Effect::Change)
         .add("settings.edit", "Opens NeoCode's settings file in a tab, to edit.", || Msg::OpenSettings)
+        .effect(Effect::Change)
+        // Running the program being debugged, or ending it, does what the
+        // program does, which can't be taken back.
         .add("debug.continue", "Starts debugging the file in front, or carries on from where it is stopped.", || Msg::Debug(debug::Step::Go))
+        .effect(Effect::Outward)
         .add("debug.pause", "Stops the program being debugged where it is.", || Msg::Debug(debug::Step::Pause))
+        .effect(Effect::Change)
         .add("debug.stop", "Ends debugging.", || Msg::Debug(debug::Step::Stop))
+        .effect(Effect::Outward)
         .add("debug.step-over", "Runs the stopped program to the next line.", || Msg::Debug(debug::Step::Over))
+        .effect(Effect::Outward)
         .add("debug.step-into", "Runs the stopped program into the call on its line.", || Msg::Debug(debug::Step::In))
+        .effect(Effect::Outward)
         .add("debug.step-out", "Runs the stopped program until the function it is in returns.", || Msg::Debug(debug::Step::Out))
+        .effect(Effect::Outward)
         .add("debug.breakpoint", "Sets or clears a breakpoint on the caret's line.", || Msg::BreakpointHere)
+        .effect(Effect::Change)
+        // As for debugging: what was run, run again or stopped.
         .add("run.stop", "Stops what was last run from a lens.", || Msg::RunStop)
+        .effect(Effect::Outward)
         .add("run.again", "Runs again what was last run from a lens.", || Msg::RunAgain)
+        .effect(Effect::Outward)
         .add("run.close", "Stops what was last run from a lens, and puts its output away.", || Msg::RunClose)
+        .effect(Effect::Outward)
         .add("git.refresh", "Reads again which files have changed since the last commit.", || Msg::Git(side::GitDo::Refresh))
+        .effect(Effect::Read)
         .add("git.stage-all", "Stages every changed file.", || Msg::Git(side::GitDo::StageAll))
+        .effect(Effect::Change)
         .add("git.unstage-all", "Unstages every staged file.", || Msg::Git(side::GitDo::UnstageAll))
-        .with("git.message", "TEXT", "Puts TEXT in the commit message, in place of what is there.", |a| Ok(Msg::GitMessage(a.text(0)?)))
+        .effect(Effect::Change)
+        .with("git.message", "text: text", "Puts TEXT in the commit message, in place of what is there.", |a| Ok(Msg::GitMessage(a.text(0)?)))
+        .effect(Effect::Change)
+        // A commit stays on this computer until pushed, and can be undone.
         .add("git.commit", "Commits what is staged, with the commit message.", || Msg::Git(side::GitDo::Commit))
+        .effect(Effect::Change)
         .add("git.push", "Pushes the branch.", || Msg::Git(side::GitDo::Push))
+        .effect(Effect::Outward)
+        // Others' work merged in is not always cleanly put back.
         .add("git.pull", "Pulls the branch.", || Msg::Git(side::GitDo::Pull))
-        .event("opened", "path, language", "A file was opened in a tab.")
-        .event("saved", "path, language", "The file in front was saved.")
-        .event("closed", "path, language", "A tab was closed.")
-        .event("folder-opened", "path", "A folder was opened in place of the one before.")
+        .effect(Effect::Outward)
+        .query("current", "", "{path: path, name: text, language: text, line: integer, column: integer, unsaved: bool, folder?: path}", "The file in front: its path, name and language, the caret's line and column (from 1), whether it has changes not saved, and the folder open.", |_, reply| Ok(Msg::Current(reply)))
+        .effect(Effect::Read)
+        .query("selection", "", "text", "The text selected in the file in front; empty if none is.", |_, reply| Ok(Msg::Selection(reply)))
+        .effect(Effect::Read)
+        .query("tabs", "", "list {path: path, name: text, language: text, unsaved: bool, front: bool}", "The tabs open, in order: the Nth is tab N of code.tab.select and code.close.", |_, reply| Ok(Msg::Tabs(reply)))
+        .effect(Effect::Read)
+        .event("opened", "path: path, language: text", "A file was opened in a tab.")
+        .event("saved", "path: path, language: text", "The file in front was saved.")
+        .event("closed", "path: path, language: text", "A tab was closed.")
+        .event("folder-opened", "path: path", "A folder was opened in place of the one before.")
         .desktop(Msg::Desktop)
 }
 
@@ -921,6 +982,38 @@ impl NeoCode {
             Msg::Jump => self.ask(intel::Ask::Definition),
             Msg::PopupKey(key) => self.popup_key(key),
             Msg::Agent(m) => self.agent_update(m),
+            Msg::Current(reply) => match self.active_tab() {
+                Some(t) => {
+                    let at = t.doc.cursor();
+                    let mut a = tab_fields(t);
+                    a["name"] = json!(t.name);
+                    a["line"] = json!(at.line + 1);
+                    a["column"] = json!(at.col + 1);
+                    a["unsaved"] = json!(t.dirty());
+                    if let Some(root) = &self.root {
+                        a["folder"] = json!(root.to_string_lossy());
+                    }
+                    reply.send(a);
+                }
+                None => reply.fail("no file is open in front"),
+            },
+            Msg::Selection(reply) => match self.active_tab() {
+                Some(t) => reply.send(t.doc.selected_text()),
+                None => reply.fail("no file is open in front"),
+            },
+            Msg::Tabs(reply) => reply.send(
+                self.tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let mut a = tab_fields(t);
+                        a["name"] = json!(t.name);
+                        a["unsaved"] = json!(t.dirty());
+                        a["front"] = json!(self.active == Some(i));
+                        a
+                    })
+                    .collect::<Vec<_>>(),
+            ),
             Msg::Keys(i) => {
                 self.keymap = KEYMAPS.get(i).map_or(Keymap::Plain, |(k, _)| *k);
                 for t in &mut self.tabs {
@@ -2020,6 +2113,69 @@ pub(crate) mod tests {
         assert!(matches!(run("code.close", vec![2.into()]), Ok(Msg::Close(1))));
         assert!(run("code.tab.select", vec![0.into()]).is_err());
         assert!(matches!(run("code.folder.open", vec![]), Ok(Msg::OpenFolder)));
+    }
+
+    #[test]
+    fn a_typed_command_refuses_a_bad_argument() {
+        use neo_desktop::control::Invocation;
+        let run = |name: &str, args: Vec<serde_json::Value>| commands().resolve(&Invocation { name: name.into(), args });
+        let e = run("code.open", vec!["src/main.rs".into(), "twelve".into()]).err().unwrap();
+        assert!(e.contains("argument 2 (line) should be a whole number"), "{e}");
+        let e = run("code.tab.select", vec!["2.5".into()]).err().unwrap();
+        assert!(e.contains("whole number"), "{e}");
+        let e = run("code.save", vec!["now".into()]).err().unwrap();
+        assert!(e.contains("takes no arguments"), "{e}");
+        // As the command line gives them, good ones still run.
+        assert!(matches!(run("code.open", vec!["src/main.rs".into(), "12".into()]), Ok(Msg::OpenPath(_, Some(11)))));
+    }
+
+    #[test]
+    fn every_command_says_what_it_does_and_takes_typed_arguments() {
+        for c in commands().commands() {
+            assert!(c.effect.is_some(), "{} has no effect", c.name);
+            assert!(c.params.is_some(), "{} is untyped", c.name);
+        }
+        for e in commands().events() {
+            assert!(e.params.iter().all(|p| p.ty != neo_desktop::control::Type::Any), "{} has an untyped field", e.name);
+        }
+    }
+
+    /// Runs `name` as `neo run` does, and the answer it gives.
+    fn ask(app: &mut NeoCode, name: &str) -> Result<Value, String> {
+        use neo_desktop::control::Invocation;
+        let (m, answer) = commands().resolve_asking(&Invocation::new(name))?;
+        app.update(m);
+        answer.expect("a query").wait()
+    }
+
+    #[test]
+    fn current_answers_with_the_file_in_front_and_where_the_caret_is() {
+        let mut app = NeoCode::sample();
+        app.update(Msg::OpenPath(PathBuf::from("src/solar.rs"), Some(4)));
+        let got = ask(&mut app, "code.current").unwrap();
+        assert_eq!(got, json!({ "path": "src/solar.rs", "name": "solar.rs", "language": "Rust", "line": 5, "column": 1, "unsaved": false }));
+        app.tabs.clear();
+        app.active = None;
+        assert!(ask(&mut app, "code.current").unwrap_err().contains("no file"));
+    }
+
+    #[test]
+    fn selection_answers_with_the_text_selected_in_front() {
+        let mut app = NeoCode::sample();
+        assert_eq!(ask(&mut app, "code.selection"), Ok(json!("")));
+        app.update(Msg::Edit(Action::SelectAll));
+        let whole = app.active_tab().unwrap().doc.text();
+        assert_eq!(ask(&mut app, "code.selection"), Ok(json!(whole)));
+    }
+
+    #[test]
+    fn tabs_answers_with_the_tabs_in_order() {
+        let mut app = NeoCode::sample();
+        app.update(Msg::Select(1));
+        let got = ask(&mut app, "code.tabs").unwrap();
+        let paths: Vec<_> = got.as_array().unwrap().iter().map(|t| (t["path"].as_str().unwrap().to_owned(), t["front"].as_bool().unwrap())).collect();
+        assert_eq!(paths, [("src/main.rs".to_owned(), false), ("src/solar.rs".to_owned(), true), ("Cargo.toml".to_owned(), false)]);
+        assert_eq!(got[2]["language"], json!("TOML"));
     }
 
     #[test]
